@@ -211,7 +211,10 @@ static void FWHT(ffe_t* data, const unsigned m, const unsigned m_truncated)
     for (; dist4 <= m; dist = dist4, dist4 <<= 2)
     {
         // For each set of dist*4 elements:
-        LEO_OPENMP_PARALLEL_FOR_IF(EnableParallel)
+        LEO_OPENMP_PARALLEL_FOR_IF(
+            EnableParallel &&
+            ShouldOpenMPParallelize(
+                (m_truncated + dist4 - 1) / dist4, dist * 8ULL, 65536ULL))
         for (int r = 0; r < (int)m_truncated; r += dist4)
         {
             // For each set of dist elements:
@@ -223,7 +226,9 @@ static void FWHT(ffe_t* data, const unsigned m, const unsigned m_truncated)
 
     // If there is one layer left:
     if (dist < m)
-        LEO_OPENMP_PARALLEL_FOR_IF(EnableParallel)
+        LEO_OPENMP_PARALLEL_FOR_IF(
+            EnableParallel &&
+            ShouldOpenMPParallelize(dist, 4ULL, 65536ULL))
         for (int i = 0; i < (int)dist; ++i)
             FWHT_2(data[i], data[i + dist]);
 }
@@ -710,6 +715,19 @@ static ffe_t LogWalsh[kOrder];
 // power-of-two lengths sum to n - 2.  The full-field table is LogWalsh.
 static ffe_t ActiveLogWalsh[kOrder - 2];
 
+#if defined(_OPENMP)
+// Ascending-index popcount buckets for O(log n)-barrier L1-blocked parallel
+// AddFormalDerivative().  Using block size B=32 for n >= 256 (and B=1 for
+// smaller n) bounds the block count to <= kOrder / 32 = 2048.
+static const unsigned kDerivativeBlockShift = 5;
+static const unsigned kDerivativeBlockSize = 1U << kDerivativeBlockShift;
+static const unsigned kDerivativeMaxBlocks = kOrder >> kDerivativeBlockShift;
+static const unsigned kDerivativeMaxBlockBits = kBits - kDerivativeBlockShift;
+static uint16_t DerivativeBlockOrder[kDerivativeMaxBlocks];
+static uint32_t DerivativeLevelOffset[kDerivativeMaxBlockBits + 1];
+static uint32_t DerivativeLevelCount[kDerivativeMaxBlockBits + 1][kDerivativeMaxBlockBits + 1];
+#endif
+
 
 static void FFTInitialize()
 {
@@ -782,6 +800,43 @@ static void FFTInitialize()
                 (static_cast<unsigned>(active[i]) * inverse_n) % kModulus);
         }
     }
+
+#if defined(_OPENMP)
+    uint32_t bucket_counts[kDerivativeMaxBlockBits + 1] = {};
+    for (unsigned j = 0; j < kDerivativeMaxBlocks; ++j)
+    {
+        unsigned pc = 0;
+        for (unsigned v = j; v != 0; v &= v - 1)
+            ++pc;
+        ++bucket_counts[pc];
+    }
+    uint32_t level_offset = 0;
+    for (unsigned pc = 0; pc <= kDerivativeMaxBlockBits; ++pc)
+    {
+        DerivativeLevelOffset[pc] = level_offset;
+        level_offset += bucket_counts[pc];
+        bucket_counts[pc] = 0;
+    }
+    for (unsigned j = 0; j < kDerivativeMaxBlocks; ++j)
+    {
+        unsigned pc = 0;
+        for (unsigned v = j; v != 0; v &= v - 1)
+            ++pc;
+        DerivativeBlockOrder[
+            DerivativeLevelOffset[pc] + bucket_counts[pc]++] =
+                static_cast<uint16_t>(j);
+    }
+    for (unsigned l = 0; l <= kDerivativeMaxBlockBits; ++l)
+    {
+        DerivativeLevelCount[l][0] = 1;
+        for (unsigned k = 1; k <= l; ++k)
+            DerivativeLevelCount[l][k] =
+                DerivativeLevelCount[l - 1][k - 1] +
+                DerivativeLevelCount[l - 1][k];
+        for (unsigned k = l + 1; k <= kDerivativeMaxBlockBits; ++k)
+            DerivativeLevelCount[l][k] = 0;
+    }
+#endif
 }
 
 /*
@@ -1193,6 +1248,35 @@ static void IFFT_DIT4_xor_Split_Range(
     TestIFFTDIT4Calls.fetch_add(dist, std::memory_order_relaxed);
     TestIFFTDIT4SplitCalls.fetch_add(dist, std::memory_order_relaxed);
 #endif
+    if (ShouldOpenMPParallelize(dist, bytes * 4))
+    {
+LEO_OPENMP_PARALLEL_FOR
+        for (int i = 0; i < (int)dist; ++i)
+        {
+            const unsigned idx = static_cast<unsigned>(i);
+            if (log_m01 == kModulus)
+                xor_mem(ops, work[idx + dist], work[idx], bytes);
+            else
+                IFFT_DIT2(ops, work[idx], work[idx + dist], log_m01, bytes);
+
+            if (log_m23 == kModulus)
+                xor_mem(ops, work[idx + dist * 3U], work[idx + dist * 2U], bytes);
+            else
+                IFFT_DIT2(ops,
+                    work[idx + dist * 2U], work[idx + dist * 3U],
+                    log_m23, bytes);
+
+            IFFT_DIT2_xor(ops,
+                work[idx], work[idx + dist * 2U],
+                xor_output[idx], xor_output[idx + dist * 2U],
+                log_m02, bytes);
+            IFFT_DIT2_xor(ops,
+                work[idx + dist], work[idx + dist * 3U],
+                xor_output[idx + dist], xor_output[idx + dist * 3U],
+                log_m02, bytes);
+        }
+        return;
+    }
     for (unsigned i = 0; i < dist; ++i)
     {
         if (log_m01 == kModulus)
@@ -1255,12 +1339,13 @@ static void IFFT_DIT_Encoder_Impl(
         // two inverse layers.  This replaces the former whole-active-prefix
         // copy plus first transform read/write with one read and one store.
         // Later layers still require the inactive suffix to contain zeros.
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    m > m_truncated && ShouldOpenMPParallelize(m - m_truncated, bytes))
         for (int i = m_truncated; i < (int)m; ++i)
             memset(work[i], 0, bytes);
 
         const unsigned full_group_count = m_truncated / 4;
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(full_group_count, bytes * 4))
         for (int group = 0; group < (int)full_group_count; ++group)
         {
             const unsigned r = static_cast<unsigned>(group) * 4U;
@@ -1300,10 +1385,11 @@ LEO_OPENMP_PARALLEL_FOR
         TestHighInputCopyShards.fetch_add(
             m_truncated, std::memory_order_relaxed);
 #endif
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(m_truncated, bytes))
         for (int i = 0; i < (int)m_truncated; ++i)
             memcpy(work[i], data[i], bytes);
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    m > m_truncated && ShouldOpenMPParallelize(m - m_truncated, bytes))
         for (int i = m_truncated; i < (int)m; ++i)
             memset(work[i], 0, bytes);
     }
@@ -1315,7 +1401,10 @@ LEO_OPENMP_PARALLEL_FOR
             FuseAccumulation && dist4 == m &&
             !UseFusedButterfly4(ops, bytes);
         // For each set of dist*4 elements:
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(
+        (m_truncated + dist4 - 1) / dist4,
+        static_cast<uint64_t>(dist) * bytes * 4))
         for (int r = 0; r < (int)m_truncated; r += dist4)
         {
             const unsigned i_end = r + dist;
@@ -1354,7 +1443,7 @@ LEO_OPENMP_PARALLEL_FOR
 
         if (xor_result && FuseAccumulation)
         {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(dist, bytes * 2))
             for (int i = 0; i < (int)dist; ++i)
             {
                 IFFT_DIT2_xor(ops,
@@ -1368,7 +1457,7 @@ LEO_OPENMP_PARALLEL_FOR
             VectorXOR_Threads(ops, bytes, dist, work + dist, work);
         else
         {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(dist, bytes * 2))
             for (int i = 0; i < (int)dist; ++i)
                 IFFT_DIT2(ops, work[i], work[i + dist], log_m, bytes);
         }
@@ -1440,7 +1529,10 @@ static bool IFFT_DIT_DecoderImpl(
             FuseAccumulation && dist4 == m &&
             !UseFusedButterfly4(ops, bytes);
         // For each set of dist*4 elements:
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(
+        (m_truncated + dist4 - 1) / dist4,
+        static_cast<uint64_t>(dist) * bytes * 4))
         for (int r = 0; r < (int)m_truncated; r += dist4)
         {
             const unsigned i_end = r + dist;
@@ -1475,7 +1567,7 @@ LEO_OPENMP_PARALLEL_FOR
 
         if (xor_result && FuseAccumulation)
         {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(dist, bytes * 2))
             for (int i = 0; i < (int)dist; ++i)
             {
                 IFFT_DIT2_xor(ops,
@@ -1489,7 +1581,7 @@ LEO_OPENMP_PARALLEL_FOR
             VectorXOR_Threads(ops, bytes, dist, work + dist, work);
         else
         {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(dist, bytes * 2))
             for (int i = 0; i < (int)dist; ++i)
             {
                 IFFT_DIT2(
@@ -1568,7 +1660,7 @@ static void StageHighDecodeSources(
     TestHighReceiveZeroShards.fetch_add(
         count - copy_count, std::memory_order_relaxed);
 #endif
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(count, bytes))
     for (int i = 0; i < (int)count; ++i)
     {
         if (sources[i])
@@ -1930,7 +2022,10 @@ static void FFT_DIT(
     for (; dist != 0; dist4 = dist, dist >>= 2)
     {
         // For each set of dist*4 elements:
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(
+        (m_truncated + dist4 - 1) / dist4,
+        static_cast<uint64_t>(dist) * bytes * 4))
         for (int r = 0; r < (int)m_truncated; r += dist4)
         {
             const unsigned i_end = r + dist;
@@ -1947,7 +2042,8 @@ LEO_OPENMP_PARALLEL_FOR
     // If there is one layer left:
     if (dist4 == 2)
     {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize((m_truncated + 1) >> 1, bytes * 2))
         for (int r = 0; r < (int)m_truncated; r += 2)
         {
             const ffe_t log_m = skewLUT[r + 1];
@@ -2033,7 +2129,7 @@ static void FFT_DIT_FromCoefficients(
     if (callsite == SourceEvaluationHighDecode &&
         TestForceHighDecodeCopyFallback.load(std::memory_order_relaxed))
     {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(m, bytes))
         for (int i = 0; i < (int)m; ++i)
             memcpy(evaluation_work[i], coefficients[i], bytes);
         TestHighCompatibilityCopyFallbacks.fetch_add(
@@ -2105,7 +2201,7 @@ LEO_OPENMP_PARALLEL_FOR
         }
         return;
     }
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(first_dist, bytes * 4))
     for (int i = 0; i < (int)first_dist; ++i)
     {
         if (use_fused_four_way)
@@ -2178,7 +2274,10 @@ LEO_OPENMP_PARALLEL_FOR
                     m / 2, std::memory_order_relaxed);
         }
 #endif
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(
+        (m_truncated + dist4 - 1) / dist4,
+        static_cast<uint64_t>(dist) * bytes * 4))
         for (int r = 0; r < (int)m_truncated; r += dist4)
         {
             const unsigned i_end = r + dist;
@@ -2239,7 +2338,8 @@ LEO_OPENMP_PARALLEL_FOR
             TestLowDirectFFTButterfly2OutCalls.fetch_add(
                 m / 2, std::memory_order_relaxed);
 #endif
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize((m_truncated + 1) >> 1, bytes * 2))
         for (int r = 0; r < (int)m_truncated; r += 2)
         {
             const ffe_t log_m = skewLUT[r + 1];
@@ -2508,7 +2608,8 @@ void ReedSolomonEncodeLow(
 #endif
             continue;
         }
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(requested_count, buffer_bytes))
         for (int i = 0; i < (int)requested_count; ++i)
         {
             void* const output = recovery[recovery_offset + i];
@@ -2674,30 +2775,61 @@ static void FFT_DIT_ErrorBits(
     unsigned dist4 = n, dist = n >> 2;
     for (; dist != 0; dist4 = dist, dist >>= 2, mip_level -=2)
     {
-        // For each set of dist*4 elements:
-LEO_OPENMP_PARALLEL_FOR
-        for (int r = 0; r < (int)n_truncated; r += dist4)
+        const unsigned groups = (n_truncated + dist4 - 1) / dist4;
+        const bool parallelize = ShouldOpenMPParallelize(
+            static_cast<uint64_t>(groups) * dist, bytes * 4);
+        if (parallelize && groups < 64 && dist > 1)
         {
-            if (!error_bits.IsNeeded(mip_level, r))
-                continue;
-
-            const unsigned i_end = r + dist;
-            const ffe_t log_m01 = skewLUT[i_end];
-            const ffe_t log_m02 = skewLUT[i_end + dist];
-            const ffe_t log_m23 = skewLUT[i_end + dist * 2];
-
-            // For each set of dist elements:
+            unsigned dist_shift = 0;
+            for (unsigned d = dist; d > 1; d >>= 1)
+                ++dist_shift;
+            const unsigned dist_mask = dist - 1;
+            const int total = static_cast<int>(groups * dist);
 LEO_OPENMP_PARALLEL_FOR
-            for (int i = r; i < (int)i_end; ++i)
+            for (int idx = 0; idx < total; ++idx)
             {
+                const unsigned g = static_cast<unsigned>(idx) >> dist_shift;
+                const unsigned r = g * dist4;
+                if (!error_bits.IsNeeded(mip_level, r))
+                    continue;
+                const unsigned i_off = static_cast<unsigned>(idx) & dist_mask;
+                const unsigned i_end = r + dist;
                 FFT_DIT4(
                     ops,
                     bytes,
-                    work + i,
+                    work + r + i_off,
                     dist,
-                    log_m01,
-                    log_m23,
-                    log_m02);
+                    skewLUT[i_end],
+                    skewLUT[i_end + dist * 2],
+                    skewLUT[i_end + dist]);
+            }
+        }
+        else
+        {
+            // For each set of dist*4 elements:
+LEO_OPENMP_PARALLEL_FOR_IF(parallelize && groups >= 2)
+            for (int r = 0; r < (int)n_truncated; r += dist4)
+            {
+                if (!error_bits.IsNeeded(mip_level, r))
+                    continue;
+
+                const unsigned i_end = r + dist;
+                const ffe_t log_m01 = skewLUT[i_end];
+                const ffe_t log_m02 = skewLUT[i_end + dist];
+                const ffe_t log_m23 = skewLUT[i_end + dist * 2];
+
+                // For each set of dist elements:
+                for (unsigned i = static_cast<unsigned>(r); i < i_end; ++i)
+                {
+                    FFT_DIT4(
+                        ops,
+                        bytes,
+                        work + i,
+                        dist,
+                        log_m01,
+                        log_m23,
+                        log_m02);
+                }
             }
         }
     }
@@ -2705,7 +2837,8 @@ LEO_OPENMP_PARALLEL_FOR
     // If there is one layer left:
     if (dist4 == 2)
     {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize((n_truncated + 1) >> 1, bytes * 2))
         for (int r = 0; r < (int)n_truncated; r += 2)
         {
             if (!error_bits.IsNeeded(mip_level, r))
@@ -2977,24 +3110,103 @@ static void mul_mem_inplace(
 }
 
 
+#if defined(_OPENMP)
+static void AddFormalDerivativeBlock(
+    const backend::Ops& ops,
+    uint64_t buffer_bytes,
+    unsigned block_size,
+    unsigned block_shift,
+    unsigned block_mask,
+    unsigned blk,
+    void** work)
+{
+    void** const dst_block = work + (blk << block_shift);
+    for (unsigned i = 1; i < block_size; ++i)
+    {
+        const unsigned width = ((i ^ (i - 1)) + 1) >> 1;
+        VectorXOR(ops, buffer_bytes, width,
+            dst_block + i - width, dst_block + i);
+    }
+    unsigned unset = block_mask ^ blk;
+    while (unset != 0)
+    {
+        const unsigned bit = unset & ((~unset) + 1U);
+        unset ^= bit;
+        VectorXOR(ops, buffer_bytes, block_size,
+            dst_block, work + ((blk | bit) << block_shift));
+    }
+}
+#endif
+
+
 static void AddFormalDerivative(
     const backend::Ops& ops,
     uint64_t buffer_bytes,
     unsigned n,
     void** work)
 {
-    // In the normalized LCH basis this triangular XOR adds f' to f.  The
-    // decoder evaluates the result only at locator roots, where f is zero, so
-    // f + f' and the formal derivative have the same requested values.
+    LEO_DEBUG_ASSERT(n >= 2 && n <= kOrder && (n & (n - 1)) == 0);
+
+    // In the normalized LCH basis this triangular XOR adds f' to f:
+    //   work_new[j] = work_old[j] ^ XOR_{b : (j & (1 << b)) == 0} work_old[j | (1 << b)].
+    // The decoder evaluates the result only at locator roots, where f is zero,
+    // so f + f' and the formal derivative have the same requested values.
+#if defined(_OPENMP)
+    if (ShouldOpenMPParallelize(n, buffer_bytes))
+    {
+        const unsigned block_shift =
+            n >= (kDerivativeBlockSize * 8U) ? kDerivativeBlockShift : 0U;
+        const unsigned block_size = 1U << block_shift;
+        const unsigned num_blocks = n >> block_shift;
+        unsigned block_bits = 0;
+        for (unsigned t = num_blocks; t > 1; t >>= 1)
+            ++block_bits;
+        const unsigned block_mask = num_blocks - 1;
+
+        // Grouping blocks of size B (B=32 for n >= 256, B=1 otherwise) by
+        // ascending block Hamming weight reduces the parallel dependency depth
+        // from O(n) to log2(n / B) - 1 (at most 10 barriers even at n = 65536).
+        // Each block completes its cache-local intra-block derivative first,
+        // then XORs unmodified neighbor blocks at popcount pc + 1 using 4-way
+        // VectorXOR.
+        AddFormalDerivativeBlock(
+            ops, buffer_bytes, block_size, block_shift, block_mask, 0, work);
+
+        if (block_bits > 1)
+        {
+LEO_OPENMP_PARALLEL
+            {
+                for (unsigned pc = 1; pc < block_bits; ++pc)
+                {
+                    const uint16_t* const blocks =
+                        DerivativeBlockOrder + DerivativeLevelOffset[pc];
+                    const int count = static_cast<int>(
+                        DerivativeLevelCount[block_bits][pc]);
+LEO_OPENMP_FOR_STATIC
+                    for (int idx = 0; idx < count; ++idx)
+                    {
+                        AddFormalDerivativeBlock(
+                            ops, buffer_bytes, block_size, block_shift,
+                            block_mask, blocks[idx], work);
+                    }
+                }
+            }
+        }
+
+        if (block_size > 1)
+        {
+            AddFormalDerivativeBlock(
+                ops, buffer_bytes, block_size, block_shift, block_mask,
+                block_mask, work);
+        }
+        return;
+    }
+#endif
+
     for (unsigned i = 1; i < n; ++i)
     {
         const unsigned width = ((i ^ (i - 1)) + 1) >> 1;
-
-        if (width < 8)
-            VectorXOR(ops, buffer_bytes, width, work + i - width, work + i);
-        else
-            VectorXOR_Threads(
-                ops, buffer_bytes, width, work + i - width, work + i);
+        VectorXOR(ops, buffer_bytes, width, work + i - width, work + i);
     }
 }
 
@@ -3022,7 +3234,7 @@ void ReedSolomonDecodePrepared(
     error_bits.Prepare();
 #endif // LEO_ERROR_BITFIELD_OPT
 
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(n, buffer_bytes))
     for (int i = 0; i < (int)n; ++i)
     {
         if (coordinate_data[i])
@@ -3044,7 +3256,7 @@ LEO_OPENMP_PARALLEL_FOR
     FFT_DIT(ops, buffer_bytes, work, n, n, FFTSkewStorage);
 #endif // LEO_ERROR_BITFIELD_OPT
 
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(n, buffer_bytes))
     for (int i = 0; i < (int)n; ++i)
     {
         if (requested_outputs[i])
@@ -3083,7 +3295,7 @@ void ReedSolomonDecodePlanned(
     LEO_DEBUG_ASSERT(n >= 2 && n <= kOrder);
     LEO_DEBUG_ASSERT(input_count <= n);
 
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(n, buffer_bytes))
     for (int i = 0; i < (int)n; ++i)
     {
         if (coordinate_data[i])
@@ -3109,7 +3321,8 @@ LEO_OPENMP_PARALLEL_FOR
 
     if (reveal_outputs)
     {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(requested_count, buffer_bytes))
         for (int i = 0; i < (int)requested_count; ++i)
         {
             const uint32_t coordinate = requested_coordinates[i];
@@ -3605,7 +3818,7 @@ void ReedSolomonDecodeLowPrepared(
     error_bits.Prepare();
 #endif
 
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(n, buffer_bytes))
     for (int i = 0; i < (int)n; ++i)
     {
         if (coordinate_data[i])
@@ -3639,7 +3852,7 @@ LEO_OPENMP_PARALLEL_FOR
     for (unsigned block = 1; block < block_count; ++block)
     {
         const unsigned offset = block * p;
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
         for (int i = 0; i < (int)p; ++i)
             muladd_mem(ops, work[i], work[offset + i],
                 block_factors[block - 1], buffer_bytes);
@@ -3652,7 +3865,7 @@ LEO_OPENMP_PARALLEL_FOR
     FFT_DIT(ops, buffer_bytes, work, p, p, FFTSkewStorage);
 #endif
 
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
     for (int i = 0; i < (int)p; ++i)
         if (requested_outputs[i])
             mul_mem_inplace(
@@ -3712,7 +3925,7 @@ static void ReedSolomonDecodeLowPrunedPlannedImpl(
     {
         // Preserve the ordinary block-zero-live path without seed-specific
         // branches in its byte and transform loops.
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(n, buffer_bytes))
         for (int i = 0; i < (int)n; ++i)
         {
             if (coordinate_data[i])
@@ -3762,7 +3975,7 @@ LEO_OPENMP_PARALLEL_FOR
             if (block_input_counts[block] == 0)
                 continue;
             const unsigned offset = block * p;
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
             for (int i = 0; i < (int)p; ++i)
                 muladd_mem(ops, work[i], work[offset + i],
                     block_factors[block - 1], buffer_bytes);
@@ -3776,7 +3989,7 @@ LEO_OPENMP_PARALLEL_FOR
         // live later block.  Folding that block's scalar into the input
         // multiplication is exact because scalar multiplication commutes with
         // the inverse LCH transform.  Its ordinary materialized slot is dead.
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
         for (int i = 0; i < (int)p; ++i)
         {
             const unsigned coordinate = seed_offset + i;
@@ -3793,7 +4006,7 @@ LEO_OPENMP_PARALLEL_FOR
             if (block == seed_block || block_input_counts[block] == 0)
                 continue;
             const unsigned offset = block * p;
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
             for (int i = 0; i < (int)p; ++i)
             {
                 const unsigned coordinate = offset + i;
@@ -3844,7 +4057,7 @@ LEO_OPENMP_PARALLEL_FOR
             if (block == seed_block || block_input_counts[block] == 0)
                 continue;
             const unsigned offset = block * p;
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
             for (int i = 0; i < (int)p; ++i)
                 muladd_mem(ops, work[i], work[offset + i],
                     block_factors[block - 1], buffer_bytes);
@@ -3874,7 +4087,8 @@ LEO_OPENMP_PARALLEL_FOR
 
     if (reveal_outputs)
     {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(requested_count, buffer_bytes))
         for (int i = 0; i < (int)requested_count; ++i)
         {
             const uint32_t coordinate = requested_coordinates[i];
@@ -4018,7 +4232,7 @@ static void ReedSolomonDecodeLowTiledPrunedPlannedImpl(
     unsigned input_plan_index = 0;
     if (!seed_from_later)
     {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
         for (int i = 0; i < (int)p; ++i)
         {
             if (coordinate_data[i])
@@ -4064,7 +4278,7 @@ LEO_OPENMP_PARALLEL_FOR
             if (input_count == 0)
                 continue;
             const unsigned offset = block * p;
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
             for (int i = 0; i < (int)p; ++i)
             {
                 const unsigned coordinate = offset + i;
@@ -4094,7 +4308,7 @@ LEO_OPENMP_PARALLEL_FOR
             else
                 IFFT_DIT_Decoder(ops, buffer_bytes, input_count, tile, p,
                     FFTSkewStorage + offset);
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
             for (int i = 0; i < (int)p; ++i)
                 muladd_mem(ops, accumulator[i], tile[i],
                     block_factors[block - 1], buffer_bytes);
@@ -4114,7 +4328,7 @@ LEO_OPENMP_PARALLEL_FOR
             const unsigned offset = block * p;
             const bool seed_accumulator = block == seed_block;
             void** const block_work = seed_accumulator ? accumulator : tile;
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
             for (int i = 0; i < (int)p; ++i)
             {
                 const unsigned coordinate = offset + i;
@@ -4152,7 +4366,7 @@ LEO_OPENMP_PARALLEL_FOR
                     FFTSkewStorage + offset);
             if (!seed_accumulator)
             {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(p, buffer_bytes))
                 for (int i = 0; i < (int)p; ++i)
                     muladd_mem(ops, accumulator[i], tile[i],
                         block_factors[block - 1], buffer_bytes);
@@ -4184,7 +4398,8 @@ LEO_OPENMP_PARALLEL_FOR
 
     if (reveal_outputs)
     {
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(requested_count, buffer_bytes))
         for (int i = 0; i < (int)requested_count; ++i)
         {
             const uint32_t coordinate = requested_coordinates[i];
@@ -4309,7 +4524,7 @@ static void FinishHighDecodeSyndrome(
     TestHighSyndromeBlockZeroXorShards.fetch_add(
         xor_shards, std::memory_order_relaxed);
 #endif
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(t, buffer_bytes))
     for (int i = 0; i < (int)t; ++i)
         if (block_zero_sources[i])
             xor_mem(ops, work[i], block_zero_sources[i], buffer_bytes);
@@ -4377,7 +4592,7 @@ void ReedSolomonDecodeHighPrepared(
     FinishHighDecodeSyndrome(
         ops, buffer_bytes, coordinate_data, block_zero_input_count,
         have_later_contribution, t, work);
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(t, buffer_bytes))
     for (int i = 0; i < (int)t; ++i)
     {
         if (coordinate_data[i])
@@ -4402,7 +4617,8 @@ LEO_OPENMP_PARALLEL_FOR
         FFT_DIT_FromCoefficients(
             ops, buffer_bytes, work, work + offset, requested_count, t,
             FFTSkewStorage + offset, NULL, SourceEvaluationHighDecode);
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(requested_count, buffer_bytes))
         for (int i = 0; i < (int)requested_count; ++i)
         {
             const unsigned coordinate = offset + i;
@@ -4577,7 +4793,7 @@ void ReedSolomonDecodeHighPrunedPlanned(
     FinishHighDecodeSyndrome(
         ops, buffer_bytes, coordinate_data, block_input_counts[0],
         have_later_contribution, t, work);
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(t, buffer_bytes))
     for (int i = 0; i < (int)t; ++i)
     {
         if (coordinate_data[i])
@@ -4637,7 +4853,7 @@ LEO_OPENMP_PARALLEL_FOR
                 TestHighCompatibilityCopyFallbacks.fetch_add(
                     1, std::memory_order_relaxed);
 #endif
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(t, buffer_bytes))
                 for (int i = 0; i < (int)t; ++i)
                     memcpy(work[offset + i], work[i], buffer_bytes);
                 const bool fallback =
@@ -4652,7 +4868,8 @@ LEO_OPENMP_PARALLEL_FOR
                 ops, buffer_bytes, work, work + offset,
                 descriptor.requested_prefix, t,
                 FFTSkewStorage + offset, NULL, SourceEvaluationHighDecode);
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(
+    descriptor.requested_end - descriptor.requested_begin, buffer_bytes))
         for (int i = (int)descriptor.requested_begin;
              i < (int)descriptor.requested_end;
              ++i)
@@ -4853,7 +5070,7 @@ void ReedSolomonDecodeHighTiledPrunedPlanned(
     FinishHighDecodeSyndrome(
         ops, buffer_bytes, coordinate_data, block_input_counts[0],
         have_later_contribution, t, accumulator);
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(t, buffer_bytes))
     for (int i = 0; i < (int)t; ++i)
     {
         if (coordinate_data[i])
@@ -4915,7 +5132,7 @@ LEO_OPENMP_PARALLEL_FOR
                 TestHighCompatibilityCopyFallbacks.fetch_add(
                     1, std::memory_order_relaxed);
 #endif
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(t, buffer_bytes))
                 for (int i = 0; i < (int)t; ++i)
                     memcpy(tile[i], accumulator[i], buffer_bytes);
                 const bool fallback =
@@ -4930,7 +5147,8 @@ LEO_OPENMP_PARALLEL_FOR
                 ops, buffer_bytes, accumulator, tile,
                 descriptor.requested_prefix, t,
                 FFTSkewStorage + offset, NULL, SourceEvaluationHighDecode);
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(
+    descriptor.requested_end - descriptor.requested_begin, buffer_bytes))
         for (int i = (int)descriptor.requested_begin;
              i < (int)descriptor.requested_end;
              ++i)
@@ -5012,7 +5230,7 @@ void ReedSolomonDecode(
 
     FWHT<true>(error_locations, kOrder, m + original_count);
 
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(kOrder, 4ULL))
     for (int i = 0; i < (int)kOrder; ++i)
         error_locations[i] = ((unsigned)error_locations[i] * (unsigned)LogWalsh[i]) % kModulus;
 
@@ -5020,7 +5238,8 @@ LEO_OPENMP_PARALLEL_FOR
 
     // work <- recovery data
 
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(recovery_count, buffer_bytes))
     for (int i = 0; i < (int)recovery_count; ++i)
     {
         if (recovery[i])
@@ -5029,13 +5248,16 @@ LEO_OPENMP_PARALLEL_FOR
         else
             memset(work[i], 0, buffer_bytes);
     }
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    m > recovery_count &&
+    ShouldOpenMPParallelize(m - recovery_count, buffer_bytes))
     for (int i = recovery_count; i < (int)m; ++i)
         memset(work[i], 0, buffer_bytes);
 
     // work <- original data
 
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    ShouldOpenMPParallelize(original_count, buffer_bytes))
     for (int i = 0; i < (int)original_count; ++i)
     {
         if (original[i])
@@ -5044,7 +5266,9 @@ LEO_OPENMP_PARALLEL_FOR
         else
             memset(work[m + i], 0, buffer_bytes);
     }
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(
+    n > m + original_count &&
+    ShouldOpenMPParallelize(n - (m + original_count), buffer_bytes))
     for (int i = m + original_count; i < (int)n; ++i)
         memset(work[i], 0, buffer_bytes);
 
@@ -5060,29 +5284,7 @@ LEO_OPENMP_PARALLEL_FOR
 
     // work <- FormalDerivative(work, n)
 
-    for (unsigned i = 1; i < n; ++i)
-    {
-        const unsigned width = ((i ^ (i - 1)) + 1) >> 1;
-
-        if (width < 8)
-        {
-            VectorXOR(
-                ops,
-                buffer_bytes,
-                width,
-                work + i - width,
-                work + i);
-        }
-        else
-        {
-            VectorXOR_Threads(
-                ops,
-                buffer_bytes,
-                width,
-                work + i - width,
-                work + i);
-        }
-    }
+    AddFormalDerivative(ops, buffer_bytes, n, work);
 
     // work <- FFT(work, n, 0) truncated to m + original_count
 

@@ -7550,9 +7550,11 @@ static void GatherTransformDecodePass(
         (use_generic || codec->profile == LEO2_PROFILE_LOW_V1 ||
          PlanUsesTranslatedLowDecode(plan)) &&
         codec->field == LEO2_FIELD_GF16;
-    if (direct_ff16_reveal)
+    if (direct_ff16_reveal &&
+        leopard::ShouldOpenMPParallelize(
+            plan->missing_originals.size(), pass_bytes))
     {
-#pragma omp parallel for
+LEO_OPENMP_PARALLEL_FOR
         for (int i = 0;
              i < static_cast<int>(plan->missing_originals.size()); ++i)
             GatherTransformDecodeOne(
@@ -9483,8 +9485,8 @@ static leo2_result TryOneShotEqualRoundedDirectRepair(
 
     size_t input_count = 0;
     size_t output_count = 0;
-    AddressRange* const input_ranges =
-        reinterpret_cast<AddressRange*>(scratch);
+    /* Keep the first pass strictly read-only so any overlapping input, output,
+       or invalid-argument failure returns before modifying caller scratch. */
     for (uint32_t i = 0; i < codec->original_count; ++i)
     {
         if ((original[i] != NULL) != (original_present[i] != 0))
@@ -9498,7 +9500,7 @@ static leo2_result TryOneShotEqualRoundedDirectRepair(
                 return LEO2_OVERLAP;
             if (!HasValidSystematicPad(codec, original[i], shard_bytes))
                 return LEO2_INVALID_ARGUMENT;
-            input_ranges[input_count++] = range;
+            ++input_count;
         }
         else
         {
@@ -9508,8 +9510,7 @@ static leo2_result TryOneShotEqualRoundedDirectRepair(
             if (RangesOverlap(range, scratch_range) ||
                 RangeOverlapsAny(range, metadata_ranges, 5))
                 return LEO2_OVERLAP;
-            input_ranges[codec->original_count + codec->recovery_count +
-                output_count++] = range;
+            ++output_count;
         }
     }
     for (uint32_t i = 0; i < codec->recovery_count; ++i)
@@ -9523,20 +9524,26 @@ static leo2_result TryOneShotEqualRoundedDirectRepair(
             return LEO2_INVALID_ARGUMENT;
         if (RangesOverlap(range, scratch_range))
             return LEO2_OVERLAP;
-        input_ranges[input_count++] = range;
+        ++input_count;
     }
     if (output_count != missing_count)
         return LEO2_INTERNAL_ERROR;
 
-    /* Compact outputs behind the actual input list before the established
-       sort/merge validator; their temporary high-water placement above kept
-       input appends from overwriting them. */
-    AddressRange* const staged_outputs = input_ranges +
-        codec->original_count + codec->recovery_count;
+    AddressRange* const input_ranges =
+        reinterpret_cast<AddressRange*>(scratch);
     AddressRange* const output_ranges = input_ranges + input_count;
-    if (output_ranges != staged_outputs)
-        memmove(output_ranges, staged_outputs,
-            output_count * sizeof(*output_ranges));
+    size_t input_write = 0;
+    size_t output_write = 0;
+    for (uint32_t i = 0; i < codec->original_count; ++i)
+    {
+        if (original[i])
+            MakeRange(original[i], shard_bytes, input_ranges[input_write++]);
+        else
+            MakeRange(restored[i], shard_bytes, output_ranges[output_write++]);
+    }
+    for (uint32_t i = 0; i < codec->recovery_count; ++i)
+        if (recovery[i])
+            MakeRange(recovery[i], shard_bytes, input_ranges[input_write++]);
     result = ValidateDisjointRanges(
         input_ranges, input_count, output_ranges, output_count);
     if (result != LEO2_SUCCESS)
@@ -10009,8 +10016,8 @@ static leo2_result ValidateRawOneShotDecodeBuffers(
 
     size_t input_count = 0;
     size_t output_count = 0;
-    const size_t output_staging_offset =
-        static_cast<size_t>(codec->original_count) + codec->recovery_count;
+    /* Keep the first pass strictly read-only so any overlapping input, output,
+       or invalid-argument failure returns before modifying caller scratch. */
     for (uint32_t i = 0; i < codec->original_count; ++i)
     {
         if ((original[i] != NULL) != (original_present[i] != 0))
@@ -10024,7 +10031,7 @@ static leo2_result ValidateRawOneShotDecodeBuffers(
                 return LEO2_OVERLAP;
             if (!HasValidSystematicPad(codec, original[i], shard_bytes))
                 return LEO2_INVALID_ARGUMENT;
-            ranges[input_count++] = range;
+            ++input_count;
         }
         else
         {
@@ -10034,7 +10041,7 @@ static leo2_result ValidateRawOneShotDecodeBuffers(
             if (RangesOverlap(range, scratch_range) ||
                 RangeOverlapsAny(range, metadata_ranges, 5))
                 return LEO2_OVERLAP;
-            ranges[output_staging_offset + output_count++] = range;
+            ++output_count;
         }
     }
     const size_t original_input_count = input_count;
@@ -10049,18 +10056,24 @@ static leo2_result ValidateRawOneShotDecodeBuffers(
             return LEO2_INVALID_ARGUMENT;
         if (RangesOverlap(range, scratch_range))
             return LEO2_OVERLAP;
-        ranges[input_count++] = range;
+        ++input_count;
     }
     if (output_count != missing_original_count)
         return LEO2_INTERNAL_ERROR;
 
-    AddressRange* const staged_outputs = ranges + output_staging_offset;
     AddressRange* const outputs = ranges + input_count;
-    if (outputs != staged_outputs)
+    size_t input_write = 0;
+    size_t output_write = 0;
+    for (uint32_t i = 0; i < codec->original_count; ++i)
     {
-        memmove(outputs, staged_outputs,
-            output_count * sizeof(*outputs));
+        if (original[i])
+            MakeRange(original[i], shard_bytes, ranges[input_write++]);
+        else
+            MakeRange(restored[i], shard_bytes, outputs[output_write++]);
     }
+    for (uint32_t i = 0; i < codec->recovery_count; ++i)
+        if (recovery[i])
+            MakeRange(recovery[i], shard_bytes, ranges[input_write++]);
     if (use_two_input_run_merge)
     {
         return ValidateTwoSortedInputRunsDisjointRanges(

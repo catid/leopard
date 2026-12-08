@@ -5877,7 +5877,8 @@ static void FinishHighDecodeSyndrome(
     TestHighSyndromeBlockZeroXorShards.fetch_add(
         xor_shards, std::memory_order_relaxed);
 #endif
-LEO_OPENMP_PARALLEL_FOR
+LEO_OPENMP_PARALLEL_FOR_IF(ShouldOpenMPParallelize(
+    t, exact_source_bytes != 0 ? exact_source_bytes : buffer_bytes))
     for (int i = 0; i < (int)t; ++i)
         if (block_zero_sources[i])
             xor_mem(ops, work[i], block_zero_sources[i],

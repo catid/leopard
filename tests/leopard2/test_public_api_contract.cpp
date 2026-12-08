@@ -2691,6 +2691,265 @@ void test_legacy_negative_contract(Counts* counts)
 #endif
 }
 
+void test_one_shot_decode_overlap_preserves_caller_buffers(
+    leo2_context* context,
+    Counts* counts)
+{
+    struct OverlapCase
+    {
+        const char* name;
+        uint32_t k;
+        uint32_t r;
+        uint32_t losses;
+        uint64_t bytes;
+        leo2_profile profile;
+        leo2_field field;
+    };
+    const OverlapCase cases[] = {
+        { "direct_repair_k8r4_l4", 8, 4, 4, 64,
+          LEO2_PROFILE_LEGACY_HIGH_V1, LEO2_FIELD_GF8 },
+        { "raw_translated_low_k32r32", 32, 32, 16, 64,
+          LEO2_PROFILE_LEGACY_HIGH_V1, LEO2_FIELD_GF8 },
+        { "raw_native_high_transform_k100r32", 100, 32, 10, 64,
+          LEO2_PROFILE_LEGACY_HIGH_V1, LEO2_FIELD_GF8 },
+        { "raw_native_high_decode_k10r6", 10, 6, 5, 64,
+          LEO2_PROFILE_LEGACY_HIGH_V1, LEO2_FIELD_GF8 },
+        { "general_gf16_k200r100", 200, 100, 10, 64,
+          LEO2_PROFILE_LEGACY_HIGH_V1, LEO2_FIELD_GF16 },
+    };
+    const uint32_t field_mask = leo2_context_field_mask(context);
+    for (size_t case_i = 0; case_i < sizeof(cases) / sizeof(cases[0]);
+         ++case_i)
+    {
+        const OverlapCase& item = cases[case_i];
+        const uint32_t required_mask = item.field == LEO2_FIELD_GF8
+            ? LEO2_FIELD_MASK_GF8 : LEO2_FIELD_MASK_GF16;
+        if ((field_mask & required_mask) == 0)
+            continue;
+
+        CodecOwner codec;
+        require_result(leo2_codec_create(context, item.k, item.r,
+            item.profile, item.field, NULL, &codec.codec),
+            LEO2_SUCCESS, "one-shot overlap codec create");
+        size_t scratch_bytes = 0;
+        require_result(leo2_decode_scratch_size(codec.codec, item.bytes,
+            &scratch_bytes), LEO2_SUCCESS, "one-shot overlap scratch query");
+        const size_t alloc_bytes = scratch_bytes < 4096 ? 4096 : scratch_bytes;
+        AlignedBuffer scratch(alloc_bytes);
+
+        std::vector<uint8_t> original_storage(
+            static_cast<size_t>(item.k) * static_cast<size_t>(item.bytes),
+            0x11u);
+        std::vector<uint8_t> recovery_storage(
+            static_cast<size_t>(item.r) * static_cast<size_t>(item.bytes),
+            0x22u);
+        std::vector<uint8_t> restored_storage(
+            static_cast<size_t>(item.k) * static_cast<size_t>(item.bytes),
+            0x33u);
+
+        std::vector<uint8_t> original_present(item.k, 1u);
+        std::vector<uint8_t> recovery_present(item.r, 1u);
+        for (uint32_t i = 1; i < 1 + item.losses; ++i)
+            original_present[i] = 0u;
+
+        // Exercise aliasing scratch against a later recovery shard, a later
+        // surviving original shard, and a later missing output shard.
+        for (unsigned target = 0; target < 3; ++target)
+        {
+            std::vector<const void*> original(item.k, NULL);
+            std::vector<const void*> recovery(item.r, NULL);
+            std::vector<void*> restored(item.k, NULL);
+            for (uint32_t i = 0; i < item.k; ++i)
+            {
+                if (original_present[i])
+                    original[i] = &original_storage[
+                        static_cast<size_t>(i) * static_cast<size_t>(item.bytes)];
+                else
+                    restored[i] = &restored_storage[
+                        static_cast<size_t>(i) * static_cast<size_t>(item.bytes)];
+            }
+            for (uint32_t i = 0; i < item.r; ++i)
+                recovery[i] = &recovery_storage[
+                    static_cast<size_t>(i) * static_cast<size_t>(item.bytes)];
+
+            memset(scratch.data(), 0xa5, alloc_bytes);
+            if (target == 0)
+                recovery[0] = scratch.data();
+            else if (target == 1)
+                original[item.k - 1] = scratch.data();
+            else
+                restored[item.losses] = scratch.data();
+
+            require_result(leo2_decode(codec.codec, item.bytes,
+                &original_present[0], &recovery_present[0],
+                &original[0], &recovery[0], &restored[0],
+                scratch.data(), scratch_bytes),
+                LEO2_OVERLAP, item.name);
+
+            const uint8_t* const scratch_view =
+                static_cast<const uint8_t*>(scratch.data());
+            for (size_t byte_i = 0; byte_i < alloc_bytes; ++byte_i)
+            {
+                require(scratch_view[byte_i] == 0xa5u,
+                    std::string(item.name) +
+                    ": one-shot decode mutated overlapping buffer before "
+                    "returning LEO2_OVERLAP");
+            }
+            ++counts->alias_checks;
+        }
+    }
+}
+
+void test_gf16_openmp_parallel_decode_consistency(
+    leo2_context* context,
+    Counts* counts)
+{
+    if ((leo2_context_field_mask(context) & LEO2_FIELD_MASK_GF16) == 0)
+        return;
+
+    struct ParallelCase
+    {
+        uint32_t k;
+        uint32_t r;
+        uint64_t bytes;
+        uint32_t flags;
+    };
+    const ParallelCase cases[] = {
+        { 128, 128, 4096, 0 },
+        { 256, 256, 4096, 0 },
+        { 256, 256, 4096, LEO2_CODEC_FORCE_GENERIC_DECODE },
+        { 512, 512, 2048, 0 },
+    };
+
+#if defined(_OPENMP)
+    struct ScopedOmpRestore
+    {
+        int saved;
+        ScopedOmpRestore() : saved(omp_get_max_threads()) {}
+        ~ScopedOmpRestore() { omp_set_num_threads(saved); }
+    } omp_restore;
+#endif
+
+    for (size_t case_i = 0; case_i < sizeof(cases) / sizeof(cases[0]);
+         ++case_i)
+    {
+        const ParallelCase& item = cases[case_i];
+        leo2_codec_options codec_options;
+        memset(&codec_options, 0, sizeof(codec_options));
+        codec_options.struct_size = sizeof(codec_options);
+        codec_options.flags = item.flags;
+
+        CodecOwner codec;
+        require_result(leo2_codec_create(context, item.k, item.r,
+            LEO2_PROFILE_LEGACY_HIGH_V1, LEO2_FIELD_GF16, &codec_options,
+            &codec.codec), LEO2_SUCCESS, "GF16 OpenMP consistency codec");
+
+        const size_t shard_bytes = static_cast<size_t>(item.bytes);
+        std::vector<uint8_t> originals(
+            static_cast<size_t>(item.k) * shard_bytes);
+        std::vector<uint8_t> recovery_serial(
+            static_cast<size_t>(item.r) * shard_bytes, 0u);
+        std::vector<uint8_t> recovery_parallel(
+            static_cast<size_t>(item.r) * shard_bytes, 0u);
+        for (uint32_t shard = 0; shard < item.k; ++shard)
+        {
+            uint8_t* const dst = &originals[static_cast<size_t>(shard) * shard_bytes];
+            for (size_t b = 0; b < shard_bytes; ++b)
+                dst[b] = static_cast<uint8_t>(
+                    (shard * 131u + b * 17u + (shard >> 4) + 7u) & 0xffu);
+        }
+
+        std::vector<const void*> orig_ptrs(item.k);
+        std::vector<void*> rec_ptrs_serial(item.r);
+        std::vector<void*> rec_ptrs_parallel(item.r);
+        for (uint32_t i = 0; i < item.k; ++i)
+            orig_ptrs[i] = &originals[static_cast<size_t>(i) * shard_bytes];
+        for (uint32_t i = 0; i < item.r; ++i)
+        {
+            rec_ptrs_serial[i] = &recovery_serial[static_cast<size_t>(i) * shard_bytes];
+            rec_ptrs_parallel[i] = &recovery_parallel[static_cast<size_t>(i) * shard_bytes];
+        }
+
+        size_t enc_scratch_bytes = 0;
+        require_result(leo2_encode_scratch_size(codec.codec, item.bytes,
+            &enc_scratch_bytes), LEO2_SUCCESS, "GF16 OpenMP encode scratch");
+        AlignedBuffer enc_scratch(enc_scratch_bytes);
+
+#if defined(_OPENMP)
+        omp_set_num_threads(1);
+#endif
+        require_result(leo2_encode(codec.codec, item.bytes, &orig_ptrs[0],
+            &rec_ptrs_serial[0], enc_scratch.data(), enc_scratch.size()),
+            LEO2_SUCCESS, "GF16 serial encode");
+
+#if defined(_OPENMP)
+        omp_set_num_threads(4);
+#endif
+        require_result(leo2_encode(codec.codec, item.bytes, &orig_ptrs[0],
+            &rec_ptrs_parallel[0], enc_scratch.data(), enc_scratch.size()),
+            LEO2_SUCCESS, "GF16 OpenMP parallel encode");
+        require(recovery_serial == recovery_parallel,
+            "GF16 OpenMP parallel encode differed from serial encode");
+
+        // Keep original[0] present and erase half of the remaining originals so
+        // block zero is non-empty and AddFormalDerivative + FFT_DIT_ErrorBits
+        // both execute in parallel.
+        std::vector<uint8_t> orig_present(item.k, 1u);
+        std::vector<uint8_t> rec_present(item.r, 0u);
+        uint32_t erased_count = 0;
+        for (uint32_t i = 1; i < item.k; i += 2)
+        {
+            orig_present[i] = 0u;
+            ++erased_count;
+        }
+        for (uint32_t i = 0; i < erased_count; ++i)
+            rec_present[i] = 1u;
+
+        PlanOwner plan;
+        require_result(leo2_decode_plan_create(codec.codec, &orig_present[0],
+            &rec_present[0], &plan.plan), LEO2_SUCCESS,
+            "GF16 OpenMP decode plan");
+        size_t dec_scratch_bytes = 0;
+        require_result(leo2_decode_plan_scratch_size(plan.plan, item.bytes,
+            &dec_scratch_bytes), LEO2_SUCCESS, "GF16 OpenMP decode scratch");
+        AlignedBuffer dec_scratch(dec_scratch_bytes);
+
+        std::vector<uint8_t> restored_storage(
+            static_cast<size_t>(item.k) * shard_bytes, 0x5au);
+        std::vector<const void*> dec_orig(item.k, NULL);
+        std::vector<const void*> dec_rec(item.r, NULL);
+        std::vector<void*> dec_restored(item.k, NULL);
+        for (uint32_t i = 0; i < item.k; ++i)
+        {
+            if (orig_present[i])
+                dec_orig[i] = &originals[static_cast<size_t>(i) * shard_bytes];
+            else
+                dec_restored[i] =
+                    &restored_storage[static_cast<size_t>(i) * shard_bytes];
+        }
+        for (uint32_t i = 0; i < item.r; ++i)
+            if (rec_present[i])
+                dec_rec[i] =
+                    &recovery_parallel[static_cast<size_t>(i) * shard_bytes];
+
+        require_result(leo2_decode_plan_execute(plan.plan, item.bytes,
+            &dec_orig[0], &dec_rec[0], &dec_restored[0],
+            dec_scratch.data(), dec_scratch.size()),
+            LEO2_SUCCESS, "GF16 OpenMP parallel decode");
+        for (uint32_t i = 0; i < item.k; ++i)
+        {
+            if (!orig_present[i])
+            {
+                require(memcmp(dec_restored[i],
+                    &originals[static_cast<size_t>(i) * shard_bytes],
+                    shard_bytes) == 0,
+                    "GF16 OpenMP parallel decode restored mismatch");
+            }
+        }
+        ++counts->scheduler_checks;
+    }
+}
+
 } // namespace
 
 int main()
@@ -2713,6 +2972,10 @@ int main()
         test_default_affinity_thread_budget(&counts);
         test_alias_and_scratch_contracts(context.context, &counts);
         test_one_shot_presence_alias_contracts(context.context, &counts);
+        test_one_shot_decode_overlap_preserves_caller_buffers(
+            context.context, &counts);
+        test_gf16_openmp_parallel_decode_consistency(
+            context.context, &counts);
         test_aligned_decode_input_staging_elision(context.context, &counts);
         test_tiled_decode_workspace_slopes(context.context, &counts);
         test_gf16_live_set_scratch_boundaries(context.context, &counts);

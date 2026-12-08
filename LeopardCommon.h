@@ -175,19 +175,28 @@
 // pragma syntax only when the compiler has enabled OpenMP; otherwise they are
 // deliberate no-ops and the following loop remains serial.
 #if defined(_OPENMP)
+    #include <omp.h>
     #if defined(_MSC_VER)
+        #define LEO_OPENMP_PARALLEL __pragma(omp parallel)
+        #define LEO_OPENMP_FOR_STATIC __pragma(omp for schedule(static))
         #define LEO_OPENMP_PARALLEL_FOR __pragma(omp parallel for)
         #define LEO_OPENMP_PARALLEL_FOR_IF(condition) \
             __pragma(omp parallel for if(condition))
     #else
         #define LEO_OPENMP_PRAGMA_IMPL(value) _Pragma(#value)
         #define LEO_OPENMP_PRAGMA(value) LEO_OPENMP_PRAGMA_IMPL(value)
+        #define LEO_OPENMP_PARALLEL \
+            LEO_OPENMP_PRAGMA(omp parallel)
+        #define LEO_OPENMP_FOR_STATIC \
+            LEO_OPENMP_PRAGMA(omp for schedule(static))
         #define LEO_OPENMP_PARALLEL_FOR \
             LEO_OPENMP_PRAGMA(omp parallel for)
         #define LEO_OPENMP_PARALLEL_FOR_IF(condition) \
             LEO_OPENMP_PRAGMA(omp parallel for if(condition))
     #endif
 #else
+    #define LEO_OPENMP_PARALLEL
+    #define LEO_OPENMP_FOR_STATIC
     #define LEO_OPENMP_PARALLEL_FOR
     #define LEO_OPENMP_PARALLEL_FOR_IF(condition)
 #endif
@@ -462,6 +471,38 @@ LEO_FORCE_INLINE unsigned NextPow2(unsigned n)
 // This works for both 8-bit and 16-bit finite fields
 
 // x[] ^= y[]
+static inline bool ShouldOpenMPParallelize(
+    uint64_t iterations,
+    uint64_t bytes_per_iteration,
+    uint64_t min_total_bytes = 262144ULL)
+{
+#if defined(_OPENMP)
+    if (iterations < 2 || bytes_per_iteration == 0)
+        return false;
+    if (bytes_per_iteration < min_total_bytes &&
+        iterations < (min_total_bytes + bytes_per_iteration - 1) /
+            bytes_per_iteration)
+        return false;
+    const int max_threads = omp_get_max_threads();
+    if (max_threads <= 1 || omp_in_parallel())
+        return false;
+    const uint64_t per_thread_floor =
+        static_cast<uint64_t>(max_threads) * 16384ULL;
+    const uint64_t threshold =
+        per_thread_floor > min_total_bytes ? per_thread_floor : min_total_bytes;
+    if (bytes_per_iteration < threshold &&
+        iterations < (threshold + bytes_per_iteration - 1) /
+            bytes_per_iteration)
+        return false;
+    return true;
+#else
+    (void)iterations;
+    (void)bytes_per_iteration;
+    (void)min_total_bytes;
+    return false;
+#endif
+}
+
 void xor_mem(
     void * LEO_RESTRICT x, const void * LEO_RESTRICT y,
     uint64_t bytes);

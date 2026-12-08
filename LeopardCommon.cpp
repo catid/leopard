@@ -410,16 +410,32 @@ void VectorXOR_Threads(
     if (count >= 4)
     {
         int i_end = count - 4;
-LEO_OPENMP_PARALLEL_FOR
-        for (int i = 0; i <= i_end; i += 4)
+        if (ShouldOpenMPParallelize(count >> 2, bytes * 4))
         {
-            xor_mem4(
-                ops,
-                x[i + 0], y[i + 0],
-                x[i + 1], y[i + 1],
-                x[i + 2], y[i + 2],
-                x[i + 3], y[i + 3],
-                bytes);
+LEO_OPENMP_PARALLEL_FOR
+            for (int i = 0; i <= i_end; i += 4)
+            {
+                xor_mem4(
+                    ops,
+                    x[i + 0], y[i + 0],
+                    x[i + 1], y[i + 1],
+                    x[i + 2], y[i + 2],
+                    x[i + 3], y[i + 3],
+                    bytes);
+            }
+        }
+        else
+        {
+            for (int i = 0; i <= i_end; i += 4)
+            {
+                xor_mem4(
+                    ops,
+                    x[i + 0], y[i + 0],
+                    x[i + 1], y[i + 1],
+                    x[i + 2], y[i + 2],
+                    x[i + 3], y[i + 3],
+                    bytes);
+            }
         }
         // The vectorized loop above consumed every complete group of four.
         const unsigned processed = count & ~3u;

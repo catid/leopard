@@ -750,6 +750,65 @@ void test_lane_varying_transform(
     counts->transforms += 2;
 }
 
+void test_ff16_parallel_formal_derivative(Counts* counts)
+{
+#if defined(_OPENMP)
+    struct ScopedOmpRestore
+    {
+        int saved;
+        ScopedOmpRestore() : saved(omp_get_max_threads()) {}
+        ~ScopedOmpRestore() { omp_set_num_threads(saved); }
+    } omp_restore;
+#endif
+
+    // Cover every power of two across both the B=1 (n < 256) and B=32
+    // (n >= 256) parallel popcount-blocked derivative regimes.
+    const unsigned sizes[] = { 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 };
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s)
+    {
+        const unsigned n = sizes[s];
+        // Choose a 64-byte-aligned shard length whose total n * bytes exceeds
+        // the OpenMP parallelization floor at 4 threads.
+        uint64_t bytes = (262144ULL + n - 1) / n;
+        bytes = (bytes + 63ULL) & ~63ULL;
+        if (bytes < 64ULL)
+            bytes = 64ULL;
+
+        std::vector<uint8_t> serial_buf(static_cast<size_t>(n * bytes));
+        std::vector<uint8_t> parallel_buf(static_cast<size_t>(n * bytes));
+        std::vector<void*> serial_ptrs(n);
+        std::vector<void*> parallel_ptrs(n);
+        for (unsigned i = 0; i < n; ++i)
+        {
+            uint8_t* const sp = &serial_buf[static_cast<size_t>(i * bytes)];
+            uint8_t* const pp = &parallel_buf[static_cast<size_t>(i * bytes)];
+            for (size_t b = 0; b < static_cast<size_t>(bytes); ++b)
+            {
+                const uint8_t v = static_cast<uint8_t>(
+                    (i * 197u + b * 29u + (i >> 3) + 11u) & 0xffu);
+                sp[b] = v;
+                pp[b] = v;
+            }
+            serial_ptrs[i] = sp;
+            parallel_ptrs[i] = pp;
+        }
+
+#if defined(_OPENMP)
+        omp_set_num_threads(1);
+#endif
+        leopard::ff16::TestOnlyAddFormalDerivative(bytes, n, &serial_ptrs[0]);
+
+#if defined(_OPENMP)
+        omp_set_num_threads(4);
+#endif
+        leopard::ff16::TestOnlyAddFormalDerivative(bytes, n, &parallel_ptrs[0]);
+
+        require(serial_buf == parallel_buf,
+            "parallel GF16 formal derivative differed from serial reference");
+        counts->derivative_symbols += n;
+    }
+}
+
 } // namespace
 
 int main()
@@ -770,6 +829,7 @@ int main()
         test_lane_varying_transform<Production16>(gf16, 4096, 0, &counts);
         test_lane_varying_transform<Production16>(
             gf16, 4096, Production16::order() - 4096, &counts);
+        test_ff16_parallel_formal_derivative(&counts);
 
         leo2_context_destroy(context);
         std::cout << "PASS active_lch"
