@@ -1048,7 +1048,7 @@ def validate_common(document: dict[str, Any], retain_samples: bool) -> None:
         qualified = build["auto_gf16_gfni_encode_kernel_qualified"]
         codec_eligible = (
             mode == 1 and
-            parameters["K"] == 1000 and parameters["R"] == 200 and
+            parameters["K"] == 1000 and parameters["R"] in {199, 200} and
             parameters["requested_profile"] == "legacy_high_v1" and
             parameters["requested_field"] == "gf16" and
             parameters["requested_backend"] == "auto" and
@@ -1059,7 +1059,10 @@ def validate_common(document: dict[str, Any], retain_samples: bool) -> None:
             resolved["padded_side"] == 256)
         selector_expected = (
             codec_eligible and qualified and
-            parameters["shard_bytes"] == 65536 and
+            ((parameters["R"] == 200 and
+              parameters["shard_bytes"] in {32768, 65536}) or
+             (parameters["R"] == 199 and
+              parameters["shard_bytes"] == 65536)) and
             parameters["loss_count"] <= parameters["R"])
         require(type(mode) is int and mode in {0, 1} and
                 type(build[
@@ -1176,6 +1179,12 @@ def validate_common(document: dict[str, Any], retain_samples: bool) -> None:
             "decode_required_work_slots", "decode_aligned_prefix_bytes",
             "decode_tail_bytes", "decode_rounded_bytes",
             "decode_multi_item_batch",
+            "low_pruned_operation_count",
+            "low_pruned_full_butterfly_count",
+            "low_pruned_fused_four_group_count",
+            "high_pruned_operation_count",
+            "high_pruned_full_butterfly_count",
+            "high_pruned_fused_four_group_count",
         })
     if document["schema"] in {
             "leopard2-benchmark-v6", "leopard2-benchmark-v7"}:
@@ -3222,7 +3231,8 @@ def main() -> int:
         auto_gf16_inactive_cells = (
             ("inactive-k999", 999, 200, 65536, "high", "gf16", "auto"),
             ("inactive-k1001", 1001, 200, 65536, "high", "gf16", "auto"),
-            ("inactive-r199", 1000, 199, 65536, "high", "gf16", "auto"),
+            ("inactive-r198", 1000, 198, 65536, "high", "gf16", "auto"),
+            ("inactive-r199-b32768", 1000, 199, 32768, "high", "gf16", "auto"),
             ("inactive-r201", 1000, 201, 65536, "high", "gf16", "auto"),
             ("inactive-b65534", 1000, 200, 65534, "high", "gf16", "auto"),
             ("inactive-b65538", 1000, 200, 65538, "high", "gf16", "auto"),
@@ -3248,7 +3258,7 @@ def main() -> int:
                     backend=cell_backend)
                 for mode in (0, 1))
             codec_eligible_neighbor = (
-                cell_k == 1000 and cell_r == 200 and
+                cell_k == 1000 and cell_r in (199, 200) and
                 cell_profile == "high" and cell_field == "gf16" and
                 cell_backend == "auto")
             for mode, document in enumerate(documents):

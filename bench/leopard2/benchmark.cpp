@@ -2546,11 +2546,21 @@ static int Run(const Options& options)
                 AutoGF16GFNIEncodeAvailableForDiagnostics(codec);
         auto_gf16_gfni_encode_kernel_qualified =
             auto_gf16_gfni_encode_kernel_available;
+        const bool auto_gf16_gfni_boundaries_enabled =
+            leopard2_internal::AutoGF16GFNIBoundariesEnabledForDiagnostics();
+        const bool auto_gf16_gfni_r19932_enabled =
+            leopard2_internal::AutoGF16GFNIR19932EnabledForDiagnostics();
+        const bool auto_gf16_gfni_cell_selected =
+            (options.r == 200U && options.bytes == 64U * 1024U) ||
+            (auto_gf16_gfni_boundaries_enabled &&
+             ((options.r == 199U && options.bytes == 64U * 1024U) ||
+              (options.r == 200U && options.bytes == 32U * 1024U) ||
+              (auto_gf16_gfni_r19932_enabled &&
+               options.r == 199U && options.bytes == 32U * 1024U)));
         auto_gf16_gfni_encode_selector_expected_selected =
             options.auto_gf16_gfni_encode_mode == 1 &&
             auto_gf16_gfni_encode_kernel_qualified &&
-            options.k == 1000 && options.r == 200 &&
-            options.bytes == 64U * 1024U &&
+            options.k == 1000 && auto_gf16_gfni_cell_selected &&
             options.profile == LEO2_PROFILE_LEGACY_HIGH_V1 &&
             options.field == LEO2_FIELD_GF16 &&
             options.backend == LEO2_BACKEND_AUTO &&
